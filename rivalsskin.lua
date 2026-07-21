@@ -1,1196 +1,1077 @@
--- RIVALS client cosmetic unlock/apply patch
--- Installs local ownership checks, live weapon viewmodel rebuilds, and Equipment menu persistence.
-
+local SOURCE = [==[
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
-local PlayerScripts = LocalPlayer:WaitForChild("PlayerScripts")
+while not LocalPlayer do
+	Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	LocalPlayer = Players.LocalPlayer
+end
+local Env = (getgenv and getgenv()) or _G
+local BOUNTY_THRESHOLD = 100000
+local ARREST_SECONDS = 4
+local EMPTY_SERVER_TIMEOUT = 4
+local SERVER_SEARCH_PAGE_LIMIT = 8
+local SERVER_SEARCH_TARGET = 12
+local LOW_SERVER_MAX_OCCUPANCY = 0.40
+local LOW_SERVER_MAX_PLAYERS = 3
+local SERVER_REVISIT_COOLDOWN = 60 * 60
+local TOTAL_KEY = "SecurityArrestTotalEarned"
+local VISITED_KEY = "SecurityArrestVisitedServers"
+local HOP_MODE_KEY = "SecurityArrestHopMode"
+local GUI_NAME = "SecurityArrestDashboard"
 
-local Controllers = PlayerScripts:WaitForChild("Controllers")
-local Modules = PlayerScripts:WaitForChild("Modules")
-
-local PlayerDataController = require(Controllers:WaitForChild("PlayerDataController"))
-local FighterController = require(Controllers:WaitForChild("FighterController"))
-local CosmeticLibrary = require(ReplicatedStorage.Modules:WaitForChild("CosmeticLibrary"))
-local ItemLibrary = require(ReplicatedStorage.Modules:WaitForChild("ItemLibrary"))
-local ReplicatedClass = require(ReplicatedStorage.Modules:WaitForChild("ReplicatedClass"))
-
-local Equipment = require(Modules.UserInterface:WaitForChild("Equipment"))
-local FloatingModelClass = require(Modules.UserInterface.Equipment:WaitForChild("FloatingModel"))
-local EquipmentStateClass = require(Modules.UserInterface.Equipment:WaitForChild("EquipmentState"))
-local StaticViewModel = require(Modules.StaticModel:WaitForChild("StaticViewModel"))
-local ClientViewModel = require(Modules.ClientReplicatedClasses.ClientFighter.ClientItem:WaitForChild("ClientViewModel"))
-local WeaponSlot = require(Modules:WaitForChild("WeaponSlot"))
-
-local state = rawget(_G, "RivalsApplyCosmeticsPatch")
-if type(state) ~= "table" then
-    state = {}
-    rawset(_G, "RivalsApplyCosmeticsPatch", state)
+if type(Env.SecurityArrestController) == "table" and type(Env.SecurityArrestController.Shutdown) == "function" then
+	pcall(Env.SecurityArrestController.Shutdown)
 end
 
-state.version = "scriptt.lua-v3-local-viewmodel"
-state.localEquips = state.localEquips or {}
-state.pendingApplies = state.pendingApplies or {}
-state.lastApply = state.lastApply or {}
-state.originals = state.originals or {}
-state.enabled = true
-
-local refreshWeaponIcons
-local refreshMenu
-
-local COSMETIC_TYPES = {
-    Skin = true,
-    Wrap = true,
-    Charm = true,
+local Controller = {
+	Running = true,
+	Connections = {},
+	CurrentTarget = nil,
+	CompletionSerial = 0,
+	IgnoredTargets = {},
+	LastRenderKey = nil,
+	Hopping = false,
+	HopStartedAt = 0,
 }
+Env.SecurityArrestController = Controller
 
-local function getThreadIdentity()
-    if type(getthreadidentity) == "function" then
-        return getthreadidentity()
-    end
-    if type(getidentity) == "function" then
-        return getidentity()
-    end
-    return nil
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local RequestStartJobSession = Remotes:WaitForChild("RequestStartJobSession")
+local RequestArrestCriminal = Remotes:WaitForChild("RequestArrestCriminal")
+local NotifyStartArresting = Remotes:WaitForChild("NotifyStartArresting")
+local NotifyStopArresting = Remotes:WaitForChild("NotifyStopArresting")
+local LocalSecurityArrestCompleted = Remotes:WaitForChild("LocalSecurityArrestCompleted")
+
+pcall(RequestStartJobSession.FireServer, RequestStartJobSession, "Security", "jobPad")
+
+local Stats = ReplicatedStorage:WaitForChild("Stats")
+
+local function connect(signal, callback)
+	local connection = signal:Connect(callback)
+	table.insert(Controller.Connections, connection)
+	return connection
 end
 
-local function setThreadIdentity(identity)
-    if type(setthreadidentity) == "function" then
-        setthreadidentity(identity)
-        return true
-    end
-    if type(set_thread_identity) == "function" then
-        set_thread_identity(identity)
-        return true
-    end
-    if type(setidentity) == "function" then
-        setidentity(identity)
-        return true
-    end
-    return false
+connect(LocalPlayer.Idled, function()
+	pcall(function()
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new(0, 0))
+	end)
+end)
+
+local function make(className, properties, parent)
+	local object = Instance.new(className)
+	for key, value in pairs(properties or {}) do
+		object[key] = value
+	end
+	object.Parent = parent
+	return object
 end
 
-local function withThreadIdentity(identity, callback)
-    local previous = getThreadIdentity()
-    local changed = setThreadIdentity(identity)
-    local ok, result = pcall(callback)
-    if changed and previous ~= nil then
-        pcall(setThreadIdentity, previous)
-    end
-    if not ok then
-        error(result, 0)
-    end
-    return result
+local function corner(parent, radius)
+	return make("UICorner", { CornerRadius = UDim.new(0, radius or 6) }, parent)
 end
 
-local function makeBudgetYielder(seconds)
-    local started = os.clock()
-    seconds = seconds or 0.012
-    return function()
-        if os.clock() - started >= seconds then
-            task.wait()
-            started = os.clock()
-        end
-    end
+local oldGui = CoreGui:FindFirstChild(GUI_NAME)
+if oldGui then
+	oldGui:Destroy()
 end
 
-local function cloneCosmetic(cosmetic)
-    if type(cosmetic) ~= "table" or not cosmetic.Name then
-        return nil
-    end
-    if type(cosmetic.Name) == "string" and string.sub(cosmetic.Name, 1, 8) == "MISSING_" then
-        return nil
-    end
+local gui = make("ScreenGui", {
+	Name = GUI_NAME,
+	ResetOnSpawn = false,
+	IgnoreGuiInset = true,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, nil)
 
-    local cloned = { Name = cosmetic.Name }
-    if cosmetic.Inverted ~= nil then
-        cloned.Inverted = cosmetic.Inverted
-    end
-    if cosmetic.IsInverted ~= nil then
-        cloned.IsInverted = cosmetic.IsInverted
-    end
-    return cloned
+local guiParent = CoreGui
+local parentOk = pcall(function()
+	gui.Parent = guiParent
+end)
+if not parentOk then
+	gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 end
 
-local function normalizeCosmetic(cosmeticType, name, options)
-    if name == nil or name == false or name == "" or name == "NONE_COSMETIC" then
-        return nil
-    end
-    if type(name) == "string" and string.sub(name, 1, 8) == "MISSING_" then
-        return nil
-    end
+local main = make("Frame", {
+	Name = "Main",
+	Size = UDim2.fromOffset(350, 360),
+	Position = UDim2.new(0, 24, 0.5, -180),
+	BackgroundColor3 = Color3.fromRGB(20, 23, 29),
+	BorderSizePixel = 0,
+}, gui)
+corner(main, 7)
+make("UIStroke", { Color = Color3.fromRGB(62, 69, 82), Thickness = 1 }, main)
 
-    local cosmetic = { Name = tostring(name) }
-    if cosmeticType == "Wrap" and type(options) == "table" then
-        local inverted = options.IsInverted
-        if inverted == nil then
-            inverted = options.Inverted
-        end
-        if inverted ~= nil then
-            cosmetic.Inverted = inverted
-            cosmetic.IsInverted = inverted
-        end
-    end
-    return cosmetic
+local header = make("Frame", {
+	Size = UDim2.new(1, 0, 0, 42),
+	BackgroundColor3 = Color3.fromRGB(29, 34, 42),
+	BorderSizePixel = 0,
+}, main)
+corner(header, 7)
+make("Frame", {
+	Position = UDim2.new(0, 0, 1, -7),
+	Size = UDim2.new(1, 0, 0, 7),
+	BackgroundColor3 = header.BackgroundColor3,
+	BorderSizePixel = 0,
+}, header)
+
+make("Frame", {
+	Position = UDim2.fromOffset(12, 12),
+	Size = UDim2.fromOffset(5, 18),
+	BackgroundColor3 = Color3.fromRGB(55, 190, 120),
+	BorderSizePixel = 0,
+}, header)
+
+make("TextLabel", {
+	Position = UDim2.fromOffset(26, 0),
+	Size = UDim2.new(1, -100, 1, 0),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamSemibold,
+	Text = "SECURITY OPERATIONS",
+	TextColor3 = Color3.fromRGB(238, 242, 247),
+	TextSize = 13,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, header)
+
+local minimizeButton = make("TextButton", {
+	Position = UDim2.new(1, -68, 0, 7),
+	Size = UDim2.fromOffset(28, 28),
+	BackgroundColor3 = Color3.fromRGB(43, 49, 59),
+	BorderSizePixel = 0,
+	Font = Enum.Font.GothamBold,
+	Text = "_",
+	TextColor3 = Color3.fromRGB(200, 207, 218),
+	TextSize = 15,
+}, header)
+corner(minimizeButton, 5)
+
+local closeButton = make("TextButton", {
+	Position = UDim2.new(1, -35, 0, 7),
+	Size = UDim2.fromOffset(28, 28),
+	BackgroundColor3 = Color3.fromRGB(90, 43, 49),
+	BorderSizePixel = 0,
+	Font = Enum.Font.GothamBold,
+	Text = "X",
+	TextColor3 = Color3.fromRGB(255, 220, 223),
+	TextSize = 12,
+}, header)
+corner(closeButton, 5)
+
+local body = make("Frame", {
+	Position = UDim2.fromOffset(0, 42),
+	Size = UDim2.new(1, 0, 1, -42),
+	BackgroundTransparency = 1,
+}, main)
+
+local statusLabel = make("TextLabel", {
+	Position = UDim2.fromOffset(14, 10),
+	Size = UDim2.new(1, -28, 0, 30),
+	BackgroundColor3 = Color3.fromRGB(35, 40, 49),
+	BorderSizePixel = 0,
+	Font = Enum.Font.GothamMedium,
+	Text = "Checking for criminals",
+	TextColor3 = Color3.fromRGB(109, 217, 163),
+	TextSize = 12,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, body)
+corner(statusLabel, 5)
+make("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, statusLabel)
+
+local earnedLabel = make("TextLabel", {
+	Position = UDim2.fromOffset(14, 49),
+	Size = UDim2.new(0.5, -18, 0, 45),
+	BackgroundColor3 = Color3.fromRGB(27, 31, 38),
+	BorderSizePixel = 0,
+	Font = Enum.Font.GothamBold,
+	Text = "EARNED\n$0",
+	TextColor3 = Color3.fromRGB(238, 242, 247),
+	TextSize = 13,
+}, body)
+corner(earnedLabel, 5)
+
+local countLabel = make("TextLabel", {
+	Position = UDim2.new(0.5, 4, 0, 49),
+	Size = UDim2.new(0.5, -18, 0, 45),
+	BackgroundColor3 = Color3.fromRGB(27, 31, 38),
+	BorderSizePixel = 0,
+	Font = Enum.Font.GothamBold,
+	Text = "OUTLAWS 0\nELIGIBLE 0",
+	TextColor3 = Color3.fromRGB(238, 242, 247),
+	TextSize = 12,
+}, body)
+corner(countLabel, 5)
+
+local targetLabel = make("TextLabel", {
+	Position = UDim2.fromOffset(14, 102),
+	Size = UDim2.new(1, -28, 0, 22),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamMedium,
+	Text = "Target: none",
+	TextColor3 = Color3.fromRGB(178, 187, 200),
+	TextSize = 11,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+}, body)
+
+local progressBack = make("Frame", {
+	Position = UDim2.fromOffset(14, 128),
+	Size = UDim2.new(1, -28, 0, 6),
+	BackgroundColor3 = Color3.fromRGB(43, 48, 58),
+	BorderSizePixel = 0,
+}, body)
+corner(progressBack, 3)
+local progressFill = make("Frame", {
+	Size = UDim2.fromScale(0, 1),
+	BackgroundColor3 = Color3.fromRGB(55, 190, 120),
+	BorderSizePixel = 0,
+}, progressBack)
+corner(progressFill, 3)
+
+make("TextLabel", {
+	Position = UDim2.fromOffset(14, 143),
+	Size = UDim2.new(1, -28, 0, 20),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamSemibold,
+	Text = "CRIMINALS IN SERVER",
+	TextColor3 = Color3.fromRGB(128, 139, 154),
+	TextSize = 10,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, body)
+
+local list = make("ScrollingFrame", {
+	Position = UDim2.fromOffset(14, 166),
+	Size = UDim2.new(1, -28, 1, -178),
+	BackgroundColor3 = Color3.fromRGB(24, 28, 34),
+	BorderSizePixel = 0,
+	ScrollBarThickness = 3,
+	ScrollBarImageColor3 = Color3.fromRGB(85, 96, 112),
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, body)
+corner(list, 5)
+local listLayout = make("UIListLayout", {
+	Padding = UDim.new(0, 4),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, list)
+make("UIPadding", {
+	PaddingTop = UDim.new(0, 6),
+	PaddingBottom = UDim.new(0, 6),
+	PaddingLeft = UDim.new(0, 6),
+	PaddingRight = UDim.new(0, 6),
+}, list)
+
+local dragStart
+local startPosition
+local dragging = false
+connect(header.InputBegan, function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPosition = main.Position
+	end
+end)
+connect(UserInputService.InputChanged, function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		local delta = input.Position - dragStart
+		main.Position = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + delta.X, startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
+	end
+end)
+connect(UserInputService.InputEnded, function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = false
+	end
+end)
+
+local minimized = false
+connect(minimizeButton.MouseButton1Click, function()
+	minimized = not minimized
+	body.Visible = not minimized
+	main.Size = minimized and UDim2.fromOffset(350, 42) or UDim2.fromOffset(350, 360)
+	minimizeButton.Text = minimized and "+" or "_"
+end)
+
+local function setStatus(text, color)
+	statusLabel.Text = tostring(text)
+	statusLabel.TextColor3 = color or Color3.fromRGB(109, 217, 163)
 end
 
-local function getWeaponName(item)
-    if type(item) ~= "table" then
-        return nil
-    end
-
-    if type(item.Name) == "string" then
-        return item.Name
-    end
-
-    local ok, value = pcall(function()
-        return item:Get("Name")
-    end)
-    if ok and type(value) == "string" then
-        return value
-    end
-
-    return nil
+local function setProgress(value)
+	progressFill.Size = UDim2.fromScale(math.clamp(value or 0, 0, 1), 1)
 end
 
-local function isLocalClientItem(item)
-    if type(item) ~= "table" then
-        return false
-    end
-
-    local localFighter = FighterController.LocalFighter
-    local clientFighter = rawget(item, "ClientFighter")
-    if type(clientFighter) == "table" then
-        if clientFighter == localFighter then
-            return true
-        end
-        if clientFighter.IsLocalPlayer ~= nil then
-            return clientFighter.IsLocalPlayer == true
-        end
-        local ok, isLocal = pcall(function()
-            return clientFighter:Get("IsLocalPlayer")
-        end)
-        if ok and isLocal ~= nil then
-            return isLocal == true
-        end
-    end
-
-    if type(localFighter) == "table" then
-        local equipped = rawget(localFighter, "EquippedItem")
-            or (type(localFighter.Get) == "function" and localFighter:Get("EquippedItem"))
-        if item == equipped then
-            return true
-        end
-        if type(localFighter.Items) == "table" then
-            for _, localItem in ipairs(localFighter.Items) do
-                if item == localItem then
-                    return true
-                end
-            end
-        end
-    end
-
-    return false
+local function formatMoney(value)
+	local integer = math.floor(tonumber(value) or 0)
+	local formatted = tostring(math.abs(integer))
+	repeat
+		local replaced, count = formatted:gsub("^(%d+)(%d%d%d)", "%1,%2")
+		formatted = replaced
+	until count == 0
+	return (integer < 0 and "-$" or "$") .. formatted
 end
 
-local function getData()
-    return PlayerDataController.CurrentData and PlayerDataController.CurrentData.Data
+local function getTeleportValue(key)
+	local ok, value = pcall(function()
+		return TeleportService:GetTeleportSetting(key)
+	end)
+	return ok and value or nil
 end
 
-local function ensureWeaponData(weapon)
-    local data = getData()
-    if not data then
-        return nil
-    end
+local totalEarned = tonumber(Env.SecurityArrestPersistedTotal) or tonumber(getTeleportValue(TOTAL_KEY)) or 0
+earnedLabel.Text = "EARNED\n" .. formatMoney(totalEarned)
 
-    data.WeaponInventory = data.WeaponInventory or {}
-    data.WeaponInventory[weapon] = data.WeaponInventory[weapon] or {
-        Name = weapon,
-        Level = 1,
-        XP = 0,
-    }
-    return data.WeaponInventory[weapon]
+local function getVisitedServers()
+	local raw = Env.SecurityArrestVisited or getTeleportValue(VISITED_KEY)
+	if type(raw) == "string" and raw ~= "" then
+		local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
+		if ok and type(decoded) == "table" then
+			raw = decoded
+		end
+	end
+	if type(raw) ~= "table" then
+		return {}
+	end
+	local now = os.time()
+	local normalized = {}
+	for key, value in pairs(raw) do
+		if type(key) == "string" and type(value) == "number" then
+			normalized[key] = value
+		elseif type(value) == "string" then
+			normalized[value] = now
+		elseif type(value) == "table" and type(value.id) == "string" then
+			normalized[value.id] = tonumber(value.visitedAt) or now
+		end
+	end
+	return normalized
 end
 
-local function mergedWeaponData(weapon, baseData)
-    if type(weapon) ~= "string" and type(baseData) == "table" then
-        weapon = baseData.Name
-    end
-    if type(weapon) ~= "string" then
-        return baseData
-    end
-
-    local merged = {}
-    if type(baseData) == "table" then
-        for key, value in pairs(baseData) do
-            merged[key] = value
-        end
-    end
-
-    merged.Name = merged.Name or weapon
-
-    local inventoryData = ensureWeaponData(weapon)
-    if type(inventoryData) == "table" then
-        merged.Level = merged.Level or inventoryData.Level
-        merged.XP = merged.XP or inventoryData.XP
-        merged.Skin = cloneCosmetic(inventoryData.Skin) or merged.Skin
-        merged.Wrap = cloneCosmetic(inventoryData.Wrap) or merged.Wrap
-        merged.Charm = cloneCosmetic(inventoryData.Charm) or merged.Charm
-    end
-
-    local cached = state.localEquips[weapon]
-    if type(cached) == "table" then
-        if cached.Skin ~= nil then
-            merged.Skin = cloneCosmetic(cached.Skin)
-        end
-        if cached.Wrap ~= nil then
-            merged.Wrap = cloneCosmetic(cached.Wrap)
-        end
-        if cached.Charm ~= nil then
-            merged.Charm = cloneCosmetic(cached.Charm)
-        end
-    end
-
-    return merged
+local visitedServers = getVisitedServers()
+local hopMode = "low"
+local serverCache = Env.SecurityArrestServerCache
+if type(serverCache) == "string" then
+	local ok, decoded = pcall(HttpService.JSONDecode, HttpService, serverCache)
+	serverCache = ok and decoded or nil
+end
+if type(serverCache) ~= "table" then
+	serverCache = {}
+end
+local serverCacheAt = tonumber(Env.SecurityArrestServerCacheAt) or 0
+local serverCursor = type(Env.SecurityArrestServerCursor) == "string" and Env.SecurityArrestServerCursor ~= "" and Env.SecurityArrestServerCursor or nil
+local serverCacheCount = 0
+for _ in pairs(serverCache) do
+	serverCacheCount = serverCacheCount + 1
 end
 
-local function replicateWeaponInventory()
-    if state._weapon_inventory_replicate_queued then
-        return
-    end
-
-    state._weapon_inventory_replicate_queued = true
-    task.defer(function()
-        state._weapon_inventory_replicate_queued = nil
-        pcall(function()
-            if PlayerDataController.CurrentData and type(PlayerDataController.CurrentData.Replicate) == "function" then
-                PlayerDataController.CurrentData:Replicate("WeaponInventory")
-            end
-        end)
-    end)
+local function saveState()
+	Env.SecurityArrestPersistedTotal = totalEarned
+	Env.SecurityArrestVisited = visitedServers
+	Env.SecurityArrestHopMode = hopMode
+	Env.SecurityArrestServerCache = serverCache
+	Env.SecurityArrestServerCacheAt = serverCacheAt
+	Env.SecurityArrestServerCursor = serverCursor
+	pcall(function()
+		TeleportService:SetTeleportSetting(TOTAL_KEY, totalEarned)
+		TeleportService:SetTeleportSetting(VISITED_KEY, HttpService:JSONEncode(visitedServers))
+		TeleportService:SetTeleportSetting(HOP_MODE_KEY, hopMode)
+	end)
 end
 
-function state.commitLocalCosmetic(weapon, cosmeticType, cosmeticName, options)
-    if state.enabled == false then
-        return nil
-    end
-    if type(weapon) ~= "string" or not COSMETIC_TYPES[cosmeticType] then
-        return nil
-    end
-
-    local cosmetic = normalizeCosmetic(cosmeticType, cosmeticName, options)
-    state.localEquips[weapon] = state.localEquips[weapon] or {}
-    state.localEquips[weapon][cosmeticType] = cosmetic
-
-    local weaponData = ensureWeaponData(weapon)
-    if weaponData then
-        weaponData[cosmeticType] = cloneCosmetic(cosmetic)
-    end
-
-    state.pendingApplies[weapon] = true
-    replicateWeaponInventory()
-    if refreshWeaponIcons then
-        refreshWeaponIcons(weapon)
-    end
-    refreshMenu(cosmeticType == "Skin")
-    return cosmetic
+local function addVisited(serverId)
+	if not serverId or serverId == "" then
+		return
+	end
+	visitedServers[serverId] = os.time()
 end
 
-state.setLocalCosmetic = state.commitLocalCosmetic
-
-local function desiredForWeapon(weapon)
-    local cached = state.localEquips[weapon]
-    local inventoryData = ensureWeaponData(weapon)
-
-    local skin = type(cached) == "table" and cloneCosmetic(cached.Skin) or nil
-    local wrap = type(cached) == "table" and cloneCosmetic(cached.Wrap) or nil
-    local charm = type(cached) == "table" and cloneCosmetic(cached.Charm) or nil
-
-    if type(inventoryData) == "table" then
-        skin = skin or cloneCosmetic(inventoryData.Skin)
-        wrap = wrap or cloneCosmetic(inventoryData.Wrap)
-        charm = charm or cloneCosmetic(inventoryData.Charm)
-    end
-
-    if not (skin or wrap or charm) then
-        return nil
-    end
-
-    return {
-        Skin = skin,
-        Wrap = wrap,
-        Charm = charm,
-    }
+local function removeVisited(serverId)
+	if serverId then
+		visitedServers[serverId] = nil
+	end
 end
 
-local function selectedWeapon()
-    return Equipment:GetSelectedWeapon()
-        or (Equipment.EquipmentState and Equipment.EquipmentState.SelectedWeapon)
-        or "Assault Rifle"
+local function isVisited(serverId)
+	local visitedAt = tonumber(visitedServers[serverId])
+	if not visitedAt then
+		return false
+	end
+	if os.time() - visitedAt < SERVER_REVISIT_COOLDOWN then
+		return true
+	end
+	visitedServers[serverId] = nil
+	return false
 end
 
-local function invCosmetic(weapon, cosmeticType)
-    local cached = state.localEquips[weapon] and state.localEquips[weapon][cosmeticType]
-    if type(cached) == "table" and cached.Name and cached.Name ~= "RANDOM_COSMETIC" then
-        return cloneCosmetic(cached)
-    end
-
-    local data = getData()
-    local inv = data and data.WeaponInventory and data.WeaponInventory[weapon]
-    local fromInventory = inv and inv[cosmeticType]
-    if type(fromInventory) == "table" and fromInventory.Name and fromInventory.Name ~= "RANDOM_COSMETIC" then
-        return cloneCosmetic(fromInventory)
-    end
-
-    local ok, weaponData = pcall(function()
-        return PlayerDataController:GetWeaponData(weapon)
-    end)
-    local fromController = ok and type(weaponData) == "table" and weaponData[cosmeticType]
-    if type(fromController) == "table" and fromController.Name and fromController.Name ~= "RANDOM_COSMETIC" then
-        return cloneCosmetic(fromController)
-    end
-
-    return nil
+local function pruneVisitedServers()
+	local now = os.time()
+	for serverId, visitedAt in pairs(visitedServers) do
+		if type(serverId) ~= "string" or type(visitedAt) ~= "number" or now - visitedAt >= SERVER_REVISIT_COOLDOWN then
+			visitedServers[serverId] = nil
+		end
+	end
 end
 
-local function selectedCosmeticOverride(equipment, cosmeticType)
-    equipment = equipment or Equipment
-
-    local selected = equipment.GetSelectedCosmetic and equipment:GetSelectedCosmetic()
-    local cosmeticInfo = selected and CosmeticLibrary.Cosmetics[selected]
-    if not (cosmeticInfo and cosmeticInfo.Type == cosmeticType) then
-        return nil
-    end
-
-    local weapon = equipment.GetSelectedWeapon and equipment:GetSelectedWeapon() or selectedWeapon()
-    local override = invCosmetic(weapon, cosmeticType) or {}
-    override.Name = selected
-
-    if cosmeticType == "Wrap" then
-        local inverted = equipment.EquipmentState and equipment.EquipmentState.CosmeticInverted
-        if inverted == nil then
-            inverted = override.Inverted
-        end
-        override.Inverted = inverted
-        override.IsInverted = inverted
-    end
-
-    return override
+local function getLocalStat(name)
+	local folder = Stats:FindFirstChild(LocalPlayer.Name .. "'s Stats")
+	local value = folder and folder:FindFirstChild(name)
+	if value and value:IsA("ValueBase") then
+		return value
+	end
+	local leaderstats = LocalPlayer:FindFirstChild("leaderstats")
+	value = leaderstats and leaderstats:FindFirstChild(name)
+	return value and value:IsA("ValueBase") and value or nil
 end
 
-local function menuViewModelName(floatingModel)
-    local equipment = floatingModel and floatingModel.Equipment or Equipment
-    local weapon = equipment.GetSelectedWeapon and equipment:GetSelectedWeapon() or selectedWeapon()
-    local skin = selectedCosmeticOverride(equipment, "Skin") or invCosmetic(weapon, "Skin")
-    return (skin and skin.Name) or weapon
+local function parsePayout(text)
+	local normalized = tostring(text or ""):lower():gsub(",", "")
+	local amount = tonumber(normalized:match("([%d%.]+)"))
+	if not amount then
+		return nil
+	end
+	if normalized:find("k", 1, true) then
+		amount = amount * 1000
+	elseif normalized:find("m", 1, true) then
+		amount = amount * 1000000
+	end
+	return math.floor(amount + 0.5)
 end
 
-refreshMenu = function(regen)
-    local floatingModel = Equipment.FloatingModel
-    if not floatingModel then
-        return
-    end
-
-    pcall(function()
-        if regen then
-            floatingModel._last_generate_state = nil
-            floatingModel._last_local_cosmetic_signature = nil
-            floatingModel._v5_signature = nil
-            floatingModel:_Generate()
-        end
-        floatingModel:_UpdateViewModel()
-        floatingModel:Update(0)
-    end)
+local function getOverheadPart(player)
+	local overheads = workspace:FindFirstChild("PlayerOverheads")
+	if overheads then
+		for _, part in ipairs(overheads:GetDescendants()) do
+			if part:IsA("BasePart") and tonumber(part:GetAttribute("PlayerUserId")) == player.UserId then
+				return part
+			end
+		end
+	end
+	return nil
 end
 
-refreshWeaponIcons = function(weapon)
-    if type(weapon) ~= "string" then
-        return
-    end
-
-    local weaponData = mergedWeaponData(weapon, ensureWeaponData(weapon))
-    local image = ItemLibrary:GetViewModelImageFromWeaponData(weaponData) or ItemLibrary:GetViewModelImage(weapon) or ""
-
-    pcall(function()
-        local left = Equipment.Interface and Equipment.Interface.Left
-        local slot = left and left._weapon_slots and left._weapon_slots[weapon]
-        if slot then
-            if slot.WeaponData ~= nil then
-                slot.WeaponData = weaponData
-            end
-            if slot.Frame and slot.Frame:FindFirstChild("Button") then
-                local icon = slot.Frame.Button:FindFirstChild("Icon", true)
-                local picture = icon and icon:FindFirstChild("Picture", true)
-                if picture and (picture:IsA("ImageLabel") or picture:IsA("ImageButton")) then
-                    picture.Image = image
-                elseif icon and (icon:IsA("ImageLabel") or icon:IsA("ImageButton")) then
-                    icon.Image = image
-                end
-            end
-            if slot.Button then
-                local icon = slot.Button:FindFirstChild("Icon", true)
-                local picture = icon and icon:FindFirstChild("Picture", true)
-                if picture and (picture:IsA("ImageLabel") or picture:IsA("ImageButton")) then
-                    picture.Image = image
-                elseif icon and (icon:IsA("ImageLabel") or icon:IsA("ImageButton")) then
-                    icon.Image = image
-                end
-            end
-        end
-    end)
-
-    pcall(function()
-        local selected = Equipment:GetSelectedWeapon()
-        if selected == weapon then
-            local right = Equipment.Interface and Equipment.Interface.Right
-            local details = right and right.Details
-            if details and details.Icon then
-                details.Icon.Image = image
-            end
-        end
-    end)
-
-    pcall(function()
-        local localFighter = FighterController.LocalFighter
-        local fighterInterface = localFighter and localFighter.FighterInterface
-        local hotbar = fighterInterface and fighterInterface.Hotbar
-        local hotbarSlots = hotbar and hotbar._hotbar_slots
-        if type(hotbarSlots) ~= "table" then
-            return
-        end
-
-        for clientItem, hotbarSlot in pairs(hotbarSlots) do
-            if getWeaponName(clientItem) == weapon and hotbarSlot and hotbarSlot.Icon then
-                hotbarSlot.Icon.Image = image
-            end
-        end
-    end)
-
+local function getBounty(player)
+	local overheadPart = getOverheadPart(player)
+	if overheadPart then
+		local label = overheadPart:FindFirstChild("CriminalCharacterTextLabel", true)
+		if label and label:IsA("TextLabel") then
+			return parsePayout(label.Text)
+		end
+	end
+	local character = player.Character
+	local label = character and character:FindFirstChild("CriminalCharacterTextLabel", true)
+	if label and label:IsA("TextLabel") then
+		return parsePayout(label.Text)
+	end
+	return nil
 end
 
-local function patchOwnership()
-    local function ownsPatch()
-        return true
-    end
-
-    state.originals.cosmeticOwnership = state.originals.cosmeticOwnership or {}
-    for _, name in ipairs({
-        "OwnsCosmeticNormally",
-        "OwnsCosmeticUniversally",
-        "OwnsCosmeticForWeapon",
-        "OwnsCosmetic",
-        "OwnsCosmeticForSomething",
-    }) do
-        if type(CosmeticLibrary[name]) == "function" then
-            state.originals.cosmeticOwnership[name] = state.originals.cosmeticOwnership[name] or CosmeticLibrary[name]
-            CosmeticLibrary[name] = ownsPatch
-        end
-    end
+local function getRoot(timeout)
+	local deadline = os.clock() + (timeout or 10)
+	repeat
+		local character = LocalPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if humanoid and humanoid.Health > 0 and root then
+			return character, root
+		end
+		task.wait(0.15)
+	until not Controller.Running or os.clock() >= deadline
+	return nil, nil
 end
 
-local function patchItemLibraryImages()
-    if not state.originals.getViewModelImage then
-        state.originals.getViewModelImage = ItemLibrary.GetViewModelImage
-        state.originals.getViewModelImageFromWeaponData = ItemLibrary.GetViewModelImageFromWeaponData
-    end
-
-    ItemLibrary.GetViewModelImage = function(self, weapon, skin, highResolution, ...)
-        return state.originals.getViewModelImage(self, weapon, skin, highResolution, ...)
-    end
-
-    ItemLibrary.GetViewModelImageFromWeaponData = function(self, weaponData, highResolution, ...)
-        if not weaponData then
-            return nil
-        end
-
-        return state.originals.getViewModelImageFromWeaponData(self, weaponData, highResolution, ...)
-    end
+local function scanCriminals()
+	local all = {}
+	local eligible = {}
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer and player.Team and player.Team.Name == "Outlaw" and player:GetAttribute("JobId") == "Criminal" then
+			local bounty = getBounty(player)
+			local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+			local record = {
+				Player = player,
+				Bounty = bounty or 0,
+				Root = root,
+				Eligible = bounty ~= nil and bounty > BOUNTY_THRESHOLD and not Controller.IgnoredTargets[player.UserId],
+			}
+			table.insert(all, record)
+			if record.Eligible then
+				table.insert(eligible, record)
+			end
+		end
+	end
+	table.sort(all, function(a, b)
+		if a.Eligible ~= b.Eligible then
+			return a.Eligible
+		end
+		if a.Bounty ~= b.Bounty then
+			return a.Bounty > b.Bounty
+		end
+		return a.Player.Name:lower() < b.Player.Name:lower()
+	end)
+	table.sort(eligible, function(a, b)
+		if a.Bounty ~= b.Bounty then
+			return a.Bounty > b.Bounty
+		end
+		return a.Player.Name:lower() < b.Player.Name:lower()
+	end)
+	return all, eligible
 end
 
-local function patchPlayerDataController()
-    if state.playerDataPatchVersion == "local-first-v2" then
-        return
-    end
-
-    state.originals.getWeaponData = state.originals.getWeaponData or PlayerDataController.GetWeaponData
-    PlayerDataController.GetWeaponData = function(self, weapon, ...)
-        if type(weapon) ~= "string" then
-            local data = state.originals.getWeaponData(self, weapon, ...)
-            return data
-        end
-
-        local data = ensureWeaponData(weapon) or { Name = weapon, Level = 1, XP = 0 }
-        local cached = state.localEquips[weapon]
-        if type(cached) == "table" then
-            if cached.Skin ~= nil then
-                data.Skin = cloneCosmetic(cached.Skin)
-            end
-            if cached.Wrap ~= nil then
-                data.Wrap = cloneCosmetic(cached.Wrap)
-            end
-            if cached.Charm ~= nil then
-                data.Charm = cloneCosmetic(cached.Charm)
-            end
-        end
-
-        return data
-    end
-    state.playerDataPatchVersion = "local-first-v2"
+local function renderCriminals(all, eligibleCount)
+	local keyParts = { tostring(eligibleCount) }
+	for _, record in ipairs(all) do
+		keyParts[#keyParts + 1] = string.format("%d:%s:%s", record.Player.UserId, tostring(record.Bounty), record.Eligible and "1" or "0")
+	end
+	local renderKey = table.concat(keyParts, "|")
+	if Controller.LastRenderKey == renderKey then
+		return
+	end
+	Controller.LastRenderKey = renderKey
+	for _, child in ipairs(list:GetChildren()) do
+		if child:IsA("GuiObject") then
+			child:Destroy()
+		end
+	end
+	countLabel.Text = string.format("OUTLAWS %d\nELIGIBLE %d", #all, eligibleCount)
+	if #all == 0 then
+		make("TextLabel", {
+			Size = UDim2.new(1, 0, 0, 28),
+			BackgroundTransparency = 1,
+			Font = Enum.Font.Gotham,
+			Text = "No outlaws detected",
+			TextColor3 = Color3.fromRGB(130, 139, 151),
+			TextSize = 11,
+		}, list)
+		return
+	end
+	for index, record in ipairs(all) do
+		local row = make("Frame", {
+			LayoutOrder = index,
+			Size = UDim2.new(1, 0, 0, 32),
+			BackgroundColor3 = record.Eligible and Color3.fromRGB(33, 57, 47) or Color3.fromRGB(32, 36, 44),
+			BorderSizePixel = 0,
+		}, list)
+		corner(row, 4)
+		make("TextLabel", {
+			Position = UDim2.fromOffset(9, 0),
+			Size = UDim2.new(0.6, -9, 1, 0),
+			BackgroundTransparency = 1,
+			Font = Enum.Font.GothamMedium,
+			Text = record.Player.DisplayName,
+			TextColor3 = Color3.fromRGB(225, 231, 239),
+			TextSize = 11,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		}, row)
+		make("TextLabel", {
+			Position = UDim2.new(0.6, 0, 0, 0),
+			Size = UDim2.new(0.4, -9, 1, 0),
+			BackgroundTransparency = 1,
+			Font = Enum.Font.GothamBold,
+			Text = formatMoney(record.Bounty),
+			TextColor3 = record.Eligible and Color3.fromRGB(104, 221, 161) or Color3.fromRGB(172, 181, 194),
+			TextSize = 11,
+			TextXAlignment = Enum.TextXAlignment.Right,
+		}, row)
+	end
 end
 
-local function patchWeaponSlot()
-    if state.weaponSlotPatchVersion == "weapon-data-v1" then
-        return
-    end
-
-    state.originals.weaponSlotSetup = state.originals.weaponSlotSetup or WeaponSlot._Setup
-    WeaponSlot._Setup = function(self, ...)
-        if type(self.Name) == "string" then
-            self.WeaponData = mergedWeaponData(self.Name, self.WeaponData or PlayerDataController:GetWeaponData(self.Name))
-        end
-        return state.originals.weaponSlotSetup(self, ...)
-    end
-    state.weaponSlotPatchVersion = "weapon-data-v1"
+local function targetState(player)
+	if not player or player.Parent ~= Players then
+		return false, "left"
+	end
+	if not player.Team or player.Team.Name ~= "Outlaw" then
+		return false, "arrested"
+	end
+	if player:GetAttribute("JobId") ~= "Criminal" then
+		return false, "arrested"
+	end
+	local bounty = getBounty(player)
+	if bounty == nil then
+		return false, "character"
+	end
+	if bounty <= BOUNTY_THRESHOLD then
+		return false, "bounty"
+	end
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not humanoid or humanoid.Health <= 0 or not root then
+		return false, "character"
+	end
+	return true, root
 end
 
-local function getSerialCodec(item)
-    if type(item) == "table" and type(item.ViewModel) == "table" and type(item.ViewModel.ToEnum) == "function" then
-        return item.ViewModel
-    end
-
-    if type(state._serial_codec) ~= "table" or type(state._serial_codec.ToEnum) ~= "function" then
-        state._serial_codec = ReplicatedClass.new(nil)
-    end
-
-    return state._serial_codec
+local function isSecurity()
+	local teamOk = LocalPlayer.Team and LocalPlayer.Team.Name == "Security"
+	local jobId = LocalPlayer:GetAttribute("JobId")
+	return teamOk or jobId == "Security"
 end
 
-local function applyDesiredToViewModelSerial(serial, item, weapon, desired)
-    if not (weapon and desired) then
-        return serial
-    end
-
-    serial = type(serial) == "table" and serial or { Data = {} }
-    serial.Data = type(serial.Data) == "table" and serial.Data or {}
-
-    local codec = getSerialCodec(item)
-    serial.Data[codec:ToEnum("Name")] = desired.Skin and desired.Skin.Name or weapon
-    if desired.Wrap then
-        serial.Data[codec:ToEnum("Wrap")] = cloneCosmetic(desired.Wrap)
-    end
-    if desired.Charm then
-        serial.Data[codec:ToEnum("Charm")] = cloneCosmetic(desired.Charm)
-    end
-
-    return serial
+local function ensureSecurity()
+	if isSecurity() then
+		return true
+	end
+	setStatus("Starting Security shift", Color3.fromRGB(245, 196, 92))
+	for attempt = 1, 5 do
+		if not Controller.Running then
+			return false
+		end
+		pcall(RequestStartJobSession.FireServer, RequestStartJobSession, "Security", "jobPad")
+		local deadline = os.clock() + 4
+		repeat
+			if isSecurity() then
+				return true
+			end
+			task.wait(0.2)
+		until not Controller.Running or os.clock() >= deadline
+		setStatus(string.format("Security retry %d/5", attempt), Color3.fromRGB(245, 196, 92))
+	end
+	setStatus("Unable to start Security shift", Color3.fromRGB(241, 103, 112))
+	return false
 end
 
-local function patchClientViewModel()
-    if state.clientViewModelPatchVersion == "first-person-codec-v3-local-only" then
-        return
-    end
+connect(LocalSecurityArrestCompleted.OnClientEvent, function()
+	Controller.CompletionSerial = Controller.CompletionSerial + 1
+end)
 
-    state.originals.clientViewModelNew = state.originals.clientViewModelNew or ClientViewModel.new
-    ClientViewModel.new = function(serial, item)
-        local weapon = getWeaponName(item)
-        local desired = weapon and desiredForWeapon(weapon)
-        if desired and isLocalClientItem(item) then
-            serial = applyDesiredToViewModelSerial(serial, item, weapon, desired)
-        end
-        return state.originals.clientViewModelNew(serial, item)
-    end
-    state.clientViewModelPatchVersion = "first-person-codec-v3-local-only"
+local function collectCashDelta(before)
+	local best = 0
+	local deadline = os.clock() + 3
+	repeat
+		local cash = getLocalStat("Cash")
+		if cash then
+			best = math.max(best, (tonumber(cash.Value) or before) - before)
+		end
+		if best > 0 then
+			break
+		end
+		task.wait(0.2)
+	until not Controller.Running or os.clock() >= deadline
+	if best > 0 then
+		totalEarned = totalEarned + best
+		earnedLabel.Text = "EARNED\n" .. formatMoney(totalEarned)
+		saveState()
+	end
 end
 
-local function patchStaticViewModel()
-    if state.staticViewModelPatchVersion == "cosmetics-v1" then
-        return
-    end
+local function arrestTarget(record)
+	local player = record.Player
+	for attempt = 1, 2 do
+		if not Controller.Running then
+			return false
+		end
+		local _, localRoot = getRoot(8)
+		if not localRoot then
+			setStatus("Waiting for character", Color3.fromRGB(245, 196, 92))
+			return false
+		end
+		local valid, targetRoot = targetState(player)
+		if not valid then
+			if targetRoot == "left" or targetRoot == "arrested" or targetRoot == "bounty" then
+				return true
+			end
+			setStatus(string.format("Streaming %s's character", player.DisplayName), Color3.fromRGB(245, 196, 92))
+			local targetDeadline = os.clock() + 8
+			repeat
+				local overheadPart = getOverheadPart(player)
+				if overheadPart and localRoot then
+					pcall(function()
+						localRoot.CFrame = overheadPart.CFrame * CFrame.new(0, 3, 0)
+						localRoot.AssemblyLinearVelocity = Vector3.zero
+					end)
+				end
+				task.wait(0.2)
+				valid, targetRoot = targetState(player)
+			until valid or targetRoot ~= "character" or not Controller.Running or os.clock() >= targetDeadline
+			if not valid then
+				if targetRoot == "character" then
+					Controller.IgnoredTargets[player.UserId] = true
+					setStatus(string.format("Skipping unloaded target %s", player.DisplayName), Color3.fromRGB(241, 103, 112))
+				end
+				return targetRoot == "left" or targetRoot == "arrested" or targetRoot == "bounty"
+			end
+		end
 
-    state.originals.staticViewModelNew = state.originals.staticViewModelNew or StaticViewModel.new
-    StaticViewModel.new = function(name, ...)
-        local weapon = name
-        local cosmeticInfo = CosmeticLibrary.Cosmetics[name]
-        if cosmeticInfo and cosmeticInfo.ItemName then
-            weapon = cosmeticInfo.ItemName
-        end
+		Controller.CurrentTarget = player
+		targetLabel.Text = string.format("Target: %s | %s", player.DisplayName, formatMoney(getBounty(player)))
+		setStatus(string.format("Arresting %s", player.DisplayName))
+		setProgress(0)
 
-        local desired = desiredForWeapon(weapon)
-        if desired and desired.Skin and desired.Skin.Name then
-            name = desired.Skin.Name
-        end
+		local cashValue = getLocalStat("Cash")
+		local cashBefore = cashValue and tonumber(cashValue.Value) or 0
+		local completionStart = Controller.CompletionSerial
+		local startTime = workspace:GetServerTimeNow()
+		local lastRequestAt = 0
+		local success = false
+		local started = os.clock()
 
-        local model = state.originals.staticViewModelNew(name, ...)
-        if desired then
-            if desired.Wrap then
-                pcall(function()
-                    model:SetWrap(cloneCosmetic(desired.Wrap))
-                end)
-            end
-            if desired.Charm then
-                pcall(function()
-                    model:SetCharm(cloneCosmetic(desired.Charm))
-                end)
-            end
-        end
-        return model
-    end
-    state.staticViewModelPatchVersion = "cosmetics-v1"
+		pcall(function()
+			localRoot.CFrame = targetRoot.CFrame * CFrame.new(0, 0, -2)
+			localRoot.AssemblyLinearVelocity = Vector3.zero
+			localRoot.AssemblyAngularVelocity = Vector3.zero
+			NotifyStartArresting:FireServer(player, startTime)
+		end)
+
+		while Controller.Running and os.clock() - started < 10 do
+			local invalidReason
+			valid, targetRoot = targetState(player)
+			if not valid then
+				invalidReason = targetRoot
+				success = invalidReason == "arrested" or invalidReason == "bounty"
+				break
+			end
+			local _, refreshedRoot = getRoot(0.5)
+			if refreshedRoot then
+				localRoot = refreshedRoot
+				pcall(function()
+					localRoot.CFrame = targetRoot.CFrame * CFrame.new(0, 0, -2)
+					localRoot.AssemblyLinearVelocity = Vector3.zero
+					localRoot.AssemblyAngularVelocity = Vector3.zero
+				end)
+			end
+
+			local elapsed = workspace:GetServerTimeNow() - startTime
+			setProgress(elapsed / ARREST_SECONDS)
+			if elapsed >= ARREST_SECONDS + 0.15 and os.clock() - lastRequestAt >= 0.8 then
+				lastRequestAt = os.clock()
+				pcall(RequestArrestCriminal.FireServer, RequestArrestCriminal, player)
+			end
+			if Controller.CompletionSerial > completionStart then
+				success = true
+				break
+			end
+			task.wait(0.05)
+		end
+
+		pcall(NotifyStopArresting.FireServer, NotifyStopArresting, player)
+		setProgress(success and 1 or 0)
+		if success then
+			setStatus(string.format("Arrested %s", player.DisplayName))
+			collectCashDelta(cashBefore)
+			Controller.CurrentTarget = nil
+			task.wait(0.5)
+			return true
+		end
+		setStatus(string.format("Retrying %s (%d/2)", player.DisplayName, attempt), Color3.fromRGB(245, 196, 92))
+		task.wait(0.8)
+	end
+	Controller.CurrentTarget = nil
+	Controller.IgnoredTargets[player.UserId] = true
+	setProgress(0)
+	return false
 end
 
-local function patchFloatingModelClass()
-    if not state.originals.fmGetOverride then
-        state.originals.fmGetOverride = FloatingModelClass._GetSelectedCosmeticOverride
-        state.originals.fmGetName = FloatingModelClass._GetViewModelName
-        state.originals.fmUpdate = FloatingModelClass._UpdateViewModel
-        state.originals.fmGenerate = FloatingModelClass._Generate
-    end
-
-    FloatingModelClass._GetSelectedCosmeticOverride = function(self, cosmeticType)
-        return selectedCosmeticOverride(self.Equipment, cosmeticType)
-    end
-
-    FloatingModelClass._GetViewModelName = function(self)
-        return menuViewModelName(self)
-    end
-
-    FloatingModelClass._UpdateViewModel = function(self)
-        local staticViewModel = self._static_viewmodel
-        if not (staticViewModel and self.Equipment and self.Equipment.IsOpen) then
-            return
-        end
-
-        local weapon = staticViewModel.WeaponName or (self.Equipment:GetSelectedWeapon() or selectedWeapon())
-        local wrap = selectedCosmeticOverride(self.Equipment, "Wrap") or invCosmetic(weapon, "Wrap")
-        local charm = selectedCosmeticOverride(self.Equipment, "Charm") or invCosmetic(weapon, "Charm")
-
-        local hasWeapon = true
-        pcall(function()
-            hasWeapon = PlayerDataController:GetWeaponData(weapon) ~= nil
-        end)
-
-        pcall(function()
-            staticViewModel:SetLocked(not hasWeapon)
-        end)
-        pcall(function()
-            staticViewModel:SetCharm(charm)
-        end)
-        pcall(function()
-            staticViewModel:SetWrap(wrap)
-        end)
-    end
-
-    FloatingModelClass._Generate = function(self)
-        if self.Equipment and self.Equipment.IsOpen then
-            local equipment = self.Equipment
-            local weapon = equipment:GetSelectedWeapon() or selectedWeapon()
-            local skin = selectedCosmeticOverride(equipment, "Skin") or invCosmetic(weapon, "Skin")
-            local wrap = selectedCosmeticOverride(equipment, "Wrap") or invCosmetic(weapon, "Wrap")
-            local charm = selectedCosmeticOverride(equipment, "Charm") or invCosmetic(weapon, "Charm")
-
-            local signature = table.concat({
-                tostring(weapon),
-                tostring(skin and skin.Name),
-                tostring(wrap and wrap.Name),
-                tostring(wrap and (wrap.Inverted or wrap.IsInverted)),
-                tostring(charm and charm.Name),
-                tostring(equipment:GetCustomizingType()),
-            }, "|")
-
-            if self._local_cosmetic_signature ~= signature then
-                self._local_cosmetic_signature = signature
-                self._last_generate_state = nil
-            end
-        end
-
-        return state.originals.fmGenerate(self)
-    end
+local function httpGet(url)
+	local ok, body = pcall(function()
+		return game:HttpGet(url)
+	end)
+	if ok and type(body) == "string" then
+		return body
+	end
+	local requestFunction = (syn and syn.request) or http_request or request
+	if type(requestFunction) == "function" then
+		local requestOk, response = pcall(requestFunction, { Url = url, Method = "GET" })
+		if requestOk and type(response) == "table" and tonumber(response.StatusCode) == 200 then
+			return response.Body
+		end
+	end
+	return nil
 end
 
-local function patchFloatingModelInstance()
-    local floatingModel = Equipment.FloatingModel
-    if not floatingModel or state.liveFloatingPatchVersion == "cosmetics-v1" then
-        return
-    end
-
-    state.originals.liveFloatingGenerate = state.originals.liveFloatingGenerate or floatingModel._Generate
-    state.originals.liveFloatingGetName = state.originals.liveFloatingGetName or floatingModel._GetViewModelName
-    state.originals.liveFloatingUpdate = state.originals.liveFloatingUpdate or floatingModel._UpdateViewModel
-    state.originals.liveFloatingOverride = state.originals.liveFloatingOverride or floatingModel._GetSelectedCosmeticOverride
-
-    floatingModel._GetSelectedCosmeticOverride = function(self, cosmeticType)
-        return selectedCosmeticOverride(self.Equipment, cosmeticType)
-    end
-
-    floatingModel._GetViewModelName = function(self)
-        return menuViewModelName(self)
-    end
-
-    floatingModel._UpdateViewModel = function(self)
-        return FloatingModelClass._UpdateViewModel(self)
-    end
-
-    floatingModel._Generate = function(self)
-        return FloatingModelClass._Generate(self)
-    end
-    state.liveFloatingPatchVersion = "cosmetics-v1"
+local function queueResume()
+	local source = Env.SecurityArrestSource
+	local queueFunction = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
+	if type(queueFunction) ~= "function" or type(source) ~= "string" then
+		return false
+	end
+	local cacheJson = HttpService:JSONEncode(serverCache)
+	local payload = "local e=(getgenv and getgenv()) or _G;" ..
+		"e.SecurityArrestPersistedTotal=" .. tostring(totalEarned) .. ";" ..
+		"e.SecurityArrestHopMode=" .. string.format("%q", hopMode) .. ";" ..
+		"e.SecurityArrestServerCache=" .. string.format("%q", cacheJson) .. ";" ..
+		"e.SecurityArrestServerCacheAt=" .. tostring(serverCacheAt) .. ";" ..
+		"e.SecurityArrestServerCursor=" .. string.format("%q", serverCursor or "") .. ";" ..
+		"e.SecurityArrestSource=" .. string.format("%q", source) .. ";" ..
+		"loadstring(e.SecurityArrestSource)()"
+	local ok = pcall(queueFunction, payload)
+	return ok
 end
 
-local function patchEquipmentState()
-    local equipmentState = Equipment.EquipmentState
-    if not equipmentState or state.equipmentStatePatchVersion == "cosmetics-v1" then
-        return
-    end
-
-    state.originals.liveSelectCosmetic = state.originals.liveSelectCosmetic or equipmentState.SelectCosmetic
-    state.originals.liveSetInverted = state.originals.liveSetInverted or equipmentState.SetCosmeticInvertedState
-    state.originals.liveStartCustomizing = state.originals.liveStartCustomizing or equipmentState.StartCustomizing
-    state.originals.equipmentSelectCosmetic = state.originals.equipmentSelectCosmetic or Equipment.SelectCosmetic
-    state.originals.equipmentStartCustomizing = state.originals.equipmentStartCustomizing or Equipment.StartCustomizing
-
-    equipmentState.SelectCosmetic = function(self, cosmeticName)
-        local weapon = selectedWeapon()
-        local cosmeticInfo = cosmeticName and CosmeticLibrary.Cosmetics[cosmeticName]
-
-        local result = state.originals.liveSelectCosmetic(self, cosmeticName)
-        if weapon and cosmeticInfo and COSMETIC_TYPES[cosmeticInfo.Type] then
-            state.commitLocalCosmetic(weapon, cosmeticInfo.Type, cosmeticName, {
-                IsInverted = self.CosmeticInverted,
-                Inverted = self.CosmeticInverted,
-            })
-            refreshMenu(cosmeticInfo.Type == "Skin")
-        else
-            refreshMenu(self.CustomizingType == "Skin")
-        end
-        return result
-    end
-
-    equipmentState.SetCosmeticInvertedState = function(self, inverted)
-        local weapon = selectedWeapon()
-        local cosmeticName = self.SelectedCosmetic
-        local cosmeticInfo = cosmeticName and CosmeticLibrary.Cosmetics[cosmeticName]
-
-        local result = state.originals.liveSetInverted(self, inverted)
-        if weapon and cosmeticInfo and cosmeticInfo.Type == "Wrap" then
-            state.commitLocalCosmetic(weapon, "Wrap", cosmeticName, {
-                IsInverted = inverted,
-                Inverted = inverted,
-            })
-            refreshMenu(false)
-        end
-        return result
-    end
-
-    equipmentState.StartCustomizing = function(self, cosmeticType)
-        local previousCosmetic = self.SelectedCosmetic
-        local previousType = self.CustomizingType
-        local weapon = selectedWeapon()
-        local previousInfo = previousCosmetic and CosmeticLibrary.Cosmetics[previousCosmetic]
-
-        if cosmeticType == nil and weapon and previousInfo and COSMETIC_TYPES[previousInfo.Type] then
-            state.commitLocalCosmetic(weapon, previousInfo.Type, previousCosmetic, {
-                IsInverted = self.CosmeticInverted,
-                Inverted = self.CosmeticInverted,
-            })
-        end
-
-        local result = state.originals.liveStartCustomizing(self, cosmeticType)
-        refreshMenu(previousType == "Skin" or cosmeticType == "Skin")
-        return result
-    end
-
-    Equipment.SelectCosmetic = function(self, cosmeticName)
-        return equipmentState:SelectCosmetic(cosmeticName)
-    end
-
-    Equipment.StartCustomizing = function(self, cosmeticType)
-        return equipmentState:StartCustomizing(cosmeticType)
-    end
-    state.equipmentStatePatchVersion = "cosmetics-v1"
+local function addServerCandidate(server, candidates, seen)
+	local serverId = type(server.id) == "string" and server.id or nil
+	local playing = tonumber(server.playing) or 0
+	local maxPlayers = tonumber(server.maxPlayers) or 0
+	local occupancy = maxPlayers > 0 and playing / maxPlayers or 1
+	if serverId and not seen[serverId] and serverId ~= game.JobId and maxPlayers > 0 and playing < maxPlayers and playing <= LOW_SERVER_MAX_PLAYERS and occupancy <= LOW_SERVER_MAX_OCCUPANCY and not isVisited(serverId) then
+		seen[serverId] = true
+		table.insert(candidates, server)
+	end
 end
 
-function state.applyToItem(item)
-    local weapon = getWeaponName(item)
-    local desired = weapon and desiredForWeapon(weapon)
-    if not desired then
-        return false, "no desired cosmetics"
-    end
-    if not isLocalClientItem(item) then
-        return false, "not local item"
-    end
-    if type(item) ~= "table" then
-        return false, "bad item"
-    end
-
-    local oldViewModel = item.ViewModel
-    if type(oldViewModel) ~= "table" then
-        return false, "no viewmodel"
-    end
-
-    local skinName = desired.Skin and desired.Skin.Name or weapon
-    local data = {}
-    data[oldViewModel:ToEnum("Name")] = skinName
-    if desired.Wrap then
-        data[oldViewModel:ToEnum("Wrap")] = cloneCosmetic(desired.Wrap)
-    end
-    if desired.Charm then
-        data[oldViewModel:ToEnum("Charm")] = cloneCosmetic(desired.Charm)
-    end
-
-    item.Data = item.Data or {}
-    item.Data.Skin = cloneCosmetic(desired.Skin)
-    item.Data.Wrap = cloneCosmetic(desired.Wrap)
-    item.Data.Charm = cloneCosmetic(desired.Charm)
-
-    local ok, newViewModelOrErr = pcall(function()
-        return withThreadIdentity(2, function()
-            return ClientViewModel.new({ Data = data }, item)
-        end)
-    end)
-    if not ok then
-        state.lastApply[weapon] = {
-            ok = false,
-            mode = "new-failed",
-            err = tostring(newViewModelOrErr),
-        }
-        return false, tostring(newViewModelOrErr)
-    end
-
-    local newViewModel = newViewModelOrErr
-    local parent = oldViewModel.Model and oldViewModel.Model.Parent
-        or workspace:WaitForChild("ViewModels"):WaitForChild("FirstPerson")
-    local wasEquipped = oldViewModel._is_equipped or item.IsEquipped
-
-    item.ViewModel = newViewModel
-    pcall(function()
-        oldViewModel:Destroy()
-    end)
-    if wasEquipped then
-        pcall(function()
-            newViewModel:Equip(true)
-        end)
-    end
-    pcall(function()
-        newViewModel:SetParent(parent)
-    end)
-
-    state.lastApply[weapon] = {
-        ok = true,
-        mode = "rebuilt-explicit",
-        skin = skinName,
-        wrap = desired.Wrap and desired.Wrap.Name or nil,
-        charm = desired.Charm and desired.Charm.Name or nil,
-    }
-    return true, "rebuilt-explicit"
+local function collectCachedServers(candidates, seen)
+	if os.time() - serverCacheAt > 120 then
+		table.clear(serverCache)
+		serverCacheCount = 0
+		return
+	end
+	for _, server in pairs(serverCache) do
+		if type(server) == "table" then
+			addServerCandidate(server, candidates, seen)
+		end
+	end
 end
 
-function state.applyToWeapon(weapon)
-    local localFighter = FighterController.LocalFighter
-    if not localFighter then
-        return { { ok = false, msg = "no local fighter" } }
-    end
-
-    local results = {}
-    local seen = {}
-
-    local function tryItem(item, label)
-        if type(item) == "table" and not seen[item] and getWeaponName(item) == weapon then
-            seen[item] = true
-            local ok, msg = state.applyToItem(item)
-            table.insert(results, {
-                label = label,
-                ok = ok,
-                msg = msg,
-            })
-        end
-    end
-
-    local equipped = rawget(localFighter, "EquippedItem")
-        or (type(localFighter.Get) == "function" and localFighter:Get("EquippedItem"))
-    tryItem(equipped, "equipped")
-
-    if type(localFighter.Items) == "table" then
-        for index, item in ipairs(localFighter.Items) do
-            tryItem(item, "items[" .. index .. "]")
-        end
-    end
-
-    return results
+local function collectServers(sortOrder, candidates, seen)
+	local cursor = serverCursor
+	for _ = 1, SERVER_SEARCH_PAGE_LIMIT do
+		local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100", game.PlaceId, sortOrder)
+		if cursor then
+			url = url .. "&cursor=" .. HttpService:UrlEncode(cursor)
+		end
+		local page
+		for attempt = 1, 2 do
+			local body = httpGet(url)
+			if body then
+				local decodeOk, decoded = pcall(HttpService.JSONDecode, HttpService, body)
+				if decodeOk and type(decoded) == "table" and type(decoded.data) == "table" then
+					page = decoded
+					break
+				end
+			end
+			if attempt < 2 then
+				task.wait(0.25)
+			else
+				break
+			end
+		end
+		if not page then
+			break
+		end
+		serverCursor = type(page.nextPageCursor) == "string" and page.nextPageCursor or nil
+		for _, server in ipairs(page.data or {}) do
+			local serverId = type(server.id) == "string" and server.id or nil
+			if serverId and (serverCache[serverId] or serverCacheCount < 100) then
+				if not serverCache[serverId] then
+					serverCacheCount = serverCacheCount + 1
+				end
+				serverCache[serverId] = {
+					id = serverId,
+					playing = tonumber(server.playing) or 0,
+					maxPlayers = tonumber(server.maxPlayers) or 0,
+				}
+			end
+			addServerCandidate(server, candidates, seen)
+		end
+		serverCacheAt = os.time()
+		if #candidates >= SERVER_SEARCH_TARGET or type(page.nextPageCursor) ~= "string" or page.nextPageCursor == "" then
+			if type(page.nextPageCursor) ~= "string" or page.nextPageCursor == "" then
+				serverCursor = nil
+			end
+			break
+		end
+		cursor = serverCursor
+	end
 end
 
-local function needsCurrentApply(item)
-    local weapon = getWeaponName(item)
-    local desired = weapon and desiredForWeapon(weapon)
-    if not desired then
-        return false
-    end
-
-    local viewModel = item and item.ViewModel
-    if type(viewModel) ~= "table" then
-        return true
-    end
-
-    local targetName = desired.Skin and desired.Skin.Name or weapon
-    local okName, currentName = pcall(function()
-        return viewModel:Get("Name")
-    end)
-    currentName = okName and currentName or viewModel.Name
-    if currentName ~= targetName then
-        return true
-    end
-
-    local currentWrap
-    pcall(function()
-        currentWrap = viewModel:Get("Wrap")
-    end)
-    if desired.Wrap and (type(currentWrap) ~= "table" or currentWrap.Name ~= desired.Wrap.Name) then
-        return true
-    end
-
-    local currentCharm
-    pcall(function()
-        currentCharm = viewModel:Get("Charm")
-    end)
-    if desired.Charm and (type(currentCharm) ~= "table" or currentCharm.Name ~= desired.Charm.Name) then
-        return true
-    end
-
-    return false
+local function findServer(mode)
+	pruneVisitedServers()
+	local candidates = {}
+	local seen = {}
+	local sortOrder = mode == "low" and "Asc" or "Desc"
+	local targetOccupancy = mode == "low" and 0 or 0.80
+	collectCachedServers(candidates, seen)
+	if #candidates < 4 then
+		collectServers(sortOrder, candidates, seen)
+	end
+	if #candidates == 0 then
+		return nil
+	end
+	table.sort(candidates, function(a, b)
+		local aOccupancy = (tonumber(a.playing) or 0) / math.max(tonumber(a.maxPlayers) or 1, 1)
+		local bOccupancy = (tonumber(b.playing) or 0) / math.max(tonumber(b.maxPlayers) or 1, 1)
+		local aDistance = math.abs(aOccupancy - targetOccupancy)
+		local bDistance = math.abs(bOccupancy - targetOccupancy)
+		if math.abs(aDistance - bDistance) > 0.001 then
+			return aDistance < bDistance
+		end
+		return (tonumber(a.playing) or 0) < (tonumber(b.playing) or 0)
+	end)
+	local pool = math.min(5, #candidates)
+	return candidates[math.random(1, pool)].id
 end
 
-local function currentEquippedItem()
-    local localFighter = FighterController.LocalFighter
-    if not localFighter then
-        return nil
-    end
-    return rawget(localFighter, "EquippedItem")
-        or (type(localFighter.Get) == "function" and localFighter:Get("EquippedItem"))
+local function serverHop()
+	if Controller.Hopping then
+		return false
+	end
+	Controller.Hopping = true
+	Controller.HopStartedAt = os.clock()
+	local selectedMode = hopMode
+	setStatus(string.format("Server hopping - %s population", selectedMode), Color3.fromRGB(113, 176, 245))
+	targetLabel.Text = "Target: none"
+	setProgress(0)
+	addVisited(game.JobId)
+
+	for hopAttempt = 1, 2 do
+		local serverId = findServer(selectedMode)
+		if not serverId then
+			Controller.Hopping = false
+			saveState()
+			setStatus("No unvisited servers available - retrying", Color3.fromRGB(245, 196, 92))
+			task.wait(2)
+			return false
+		end
+
+		hopMode = "low"
+		addVisited(serverId)
+		Controller.PendingServerId = serverId
+		Controller.HopRetryRequested = false
+		saveState()
+		queueResume()
+
+		local ok = pcall(TeleportService.TeleportToPlaceInstance, TeleportService, game.PlaceId, serverId, LocalPlayer)
+		if not ok then
+			Controller.PendingServerId = nil
+			Controller.HopRetryRequested = true
+		end
+		for _ = 1, 50 do
+			if Controller.HopRetryRequested or not Controller.Running then
+				break
+			end
+			task.wait(0.1)
+		end
+		if not Controller.HopRetryRequested then
+			setStatus("Teleporting to new server", Color3.fromRGB(113, 176, 245))
+			return false
+		end
+
+		hopMode = selectedMode
+		Controller.PendingServerId = nil
+		saveState()
+		if hopAttempt == 1 then
+			setStatus("Teleport failed - trying another server", Color3.fromRGB(241, 103, 112))
+		end
+	end
+	Controller.Hopping = false
+	setStatus("Server hop failed - retrying", Color3.fromRGB(241, 103, 112))
+	task.wait(2)
+	return false
 end
 
-local function installLoops()
-    state.loopToken = (state.loopToken or 0) + 1
-    local loopToken = state.loopToken
-
-    task.spawn(function()
-        while state.loopToken == loopToken do
-            local didWork = false
-            for weapon in pairs(state.pendingApplies) do
-                didWork = true
-                state.pendingApplies[weapon] = nil
-                pcall(function()
-                    state.applyToWeapon(weapon)
-                end)
-            end
-            task.wait(didWork and 0.05 or 0.25)
-        end
-    end)
-
-    task.spawn(function()
-        while state.loopToken == loopToken do
-            pcall(function()
-                local item = currentEquippedItem()
-                local weapon = getWeaponName(item)
-                if weapon and needsCurrentApply(item) then
-                    state.applyToWeapon(weapon)
-                end
-            end)
-            task.wait(0.2)
-        end
-    end)
+function Controller.Shutdown()
+	if not Controller.Running then
+		return
+	end
+	Controller.Running = false
+	if Controller.CurrentTarget then
+		pcall(NotifyStopArresting.FireServer, NotifyStopArresting, Controller.CurrentTarget)
+	end
+	saveState()
+	for _, connection in ipairs(Controller.Connections) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	table.clear(Controller.Connections)
+	if gui and gui.Parent then
+		gui:Destroy()
+	end
+	if Env.SecurityArrestController == Controller then
+		Env.SecurityArrestController = nil
+	end
 end
 
-local function patchRemote()
-    if state.remoteHookVersion == "equip-local-gated-v1" or type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" or type(newcclosure) ~= "function" then
-        return
-    end
+connect(closeButton.MouseButton1Click, Controller.Shutdown)
+connect(TeleportService.TeleportInitFailed, function(player)
+	if player == LocalPlayer and Controller.Running then
+		Controller.PendingServerId = nil
+		Controller.HopRetryRequested = true
+		Controller.Hopping = false
+		saveState()
+	end
+end)
 
-    local remote = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Data"):WaitForChild("EquipCosmetic")
-    local oldNamecall
-    oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-        local method = getnamecallmethod()
-        if state.enabled ~= false and self == remote and method == "FireServer" then
-            local weapon, cosmeticType, cosmeticName, options = ...
-            if type(weapon) == "string" and COSMETIC_TYPES[cosmeticType] then
-                state.commitLocalCosmetic(weapon, cosmeticType, cosmeticName, options)
-                return nil
-            end
-        end
-        return oldNamecall(self, ...)
-    end))
+task.spawn(function()
+	local emptySince = nil
+	while Controller.Running do
+		if Controller.Hopping then
+			if os.clock() - Controller.HopStartedAt >= 20 then
+				Controller.Hopping = false
+				Controller.PendingServerId = nil
+				setStatus("Teleport stalled - retrying", Color3.fromRGB(241, 103, 112))
+			else
+				task.wait(0.5)
+				continue
+			end
+		end
+		if not ensureSecurity() then
+			task.wait(5)
+			continue
+		end
 
-    state.namecallHooked = true
-    state.remoteHookVersion = "equip-local-gated-v1"
+		setStatus("Checking for criminals")
+		local all, eligible = scanCriminals()
+		renderCriminals(all, #eligible)
+
+		if #eligible == 0 then
+			emptySince = emptySince or os.clock()
+			local remaining = math.max(0, math.ceil(EMPTY_SERVER_TIMEOUT - (os.clock() - emptySince)))
+			setStatus(string.format("Checking for criminals - hopping in %ds", remaining), Color3.fromRGB(245, 196, 92))
+			if remaining <= 0 and Controller.Running then
+				if Env.SecurityArrestDisableHop then
+					setStatus("No eligible criminals - hop paused for testing", Color3.fromRGB(245, 196, 92))
+					emptySince = os.clock()
+				else
+					serverHop()
+				end
+			else
+				task.wait(1)
+			end
+		else
+			emptySince = nil
+			for _, record in ipairs(eligible) do
+				if not Controller.Running then
+					break
+				end
+				if not isSecurity() then
+					break
+				end
+				arrestTarget(record)
+				local refreshedAll, refreshedEligible = scanCriminals()
+				renderCriminals(refreshedAll, #refreshedEligible)
+			end
+			setStatus("Checking for criminals")
+			targetLabel.Text = "Target: none"
+			setProgress(0)
+			task.wait(3)
+			local settledAll, settledEligible = scanCriminals()
+			renderCriminals(settledAll, #settledEligible)
+			if #settledEligible == 0 and Controller.Running then
+				if Env.SecurityArrestDisableHop then
+					setStatus("Server cleared - hop paused for testing", Color3.fromRGB(245, 196, 92))
+					emptySince = os.clock()
+				else
+					serverHop()
+				end
+			end
+		end
+	end
+end)
+]==]
+
+local Env = (getgenv and getgenv()) or _G
+Env.SecurityArrestSource = SOURCE
+
+local chunk, compileError = loadstring(SOURCE)
+assert(chunk, compileError)
+
+if Env.SecurityArrestCompileOnly then
+	print("[SecurityArrest] syntax OK")
+	return
 end
 
-function state.uninstall()
-    state.enabled = false
-    state.loopToken = (state.loopToken or 0) + 1
-    state.pendingApplies = {}
-    state._weapon_inventory_replicate_queued = nil
-
-    local originals = state.originals or {}
-
-    if type(originals.cosmeticOwnership) == "table" then
-        for name, original in pairs(originals.cosmeticOwnership) do
-            if type(original) == "function" then
-                CosmeticLibrary[name] = original
-            end
-        end
-    end
-
-    if originals.getViewModelImage then
-        ItemLibrary.GetViewModelImage = originals.getViewModelImage
-    end
-    if originals.getViewModelImageFromWeaponData then
-        ItemLibrary.GetViewModelImageFromWeaponData = originals.getViewModelImageFromWeaponData
-    end
-    if originals.getWeaponData then
-        PlayerDataController.GetWeaponData = originals.getWeaponData
-    end
-    if originals.weaponSlotSetup then
-        WeaponSlot._Setup = originals.weaponSlotSetup
-    end
-    if originals.clientViewModelNew then
-        ClientViewModel.new = originals.clientViewModelNew
-    end
-    if originals.staticViewModelNew then
-        StaticViewModel.new = originals.staticViewModelNew
-    end
-
-    if originals.fmGetOverride then
-        FloatingModelClass._GetSelectedCosmeticOverride = originals.fmGetOverride
-    end
-    if originals.fmGetName then
-        FloatingModelClass._GetViewModelName = originals.fmGetName
-    end
-    if originals.fmUpdate then
-        FloatingModelClass._UpdateViewModel = originals.fmUpdate
-    end
-    if originals.fmGenerate then
-        FloatingModelClass._Generate = originals.fmGenerate
-    end
-
-    local floatingModel = Equipment.FloatingModel
-    if floatingModel then
-        if originals.liveFloatingGenerate then
-            floatingModel._Generate = originals.liveFloatingGenerate
-        end
-        if originals.liveFloatingGetName then
-            floatingModel._GetViewModelName = originals.liveFloatingGetName
-        end
-        if originals.liveFloatingUpdate then
-            floatingModel._UpdateViewModel = originals.liveFloatingUpdate
-        end
-        if originals.liveFloatingOverride then
-            floatingModel._GetSelectedCosmeticOverride = originals.liveFloatingOverride
-        end
-    end
-
-    local equipmentState = Equipment.EquipmentState
-    if equipmentState then
-        if originals.liveSelectCosmetic then
-            equipmentState.SelectCosmetic = originals.liveSelectCosmetic
-        end
-        if originals.liveSetInverted then
-            equipmentState.SetCosmeticInvertedState = originals.liveSetInverted
-        end
-        if originals.liveStartCustomizing then
-            equipmentState.StartCustomizing = originals.liveStartCustomizing
-        end
-    end
-    if originals.equipmentSelectCosmetic then
-        Equipment.SelectCosmetic = originals.equipmentSelectCosmetic
-    end
-    if originals.equipmentStartCustomizing then
-        Equipment.StartCustomizing = originals.equipmentStartCustomizing
-    end
-
-    state.playerDataPatchVersion = nil
-    state.clientViewModelPatchVersion = nil
-    state.weaponSlotPatchVersion = nil
-    state.staticViewModelPatchVersion = nil
-    state.liveFloatingPatchVersion = nil
-    state.equipmentStatePatchVersion = nil
-    state.enabled = false
-    return true
-end
-
-state.disable = state.uninstall
-
-local function loadAllCosmeticsIntoInventory()
-    local data = getData()
-    if not data then
-        return
-    end
-
-    data.CosmeticInventory = data.CosmeticInventory or {}
-    data.WeaponInventory = data.WeaponInventory or {}
-
-    local yieldIfNeeded = makeBudgetYielder()
-    for cosmeticName, cosmeticInfo in pairs(CosmeticLibrary.Cosmetics or {}) do
-        if type(cosmeticName) == "string" and type(cosmeticInfo) == "table" then
-            data.CosmeticInventory[cosmeticName] = data.CosmeticInventory[cosmeticName] or true
-        end
-        yieldIfNeeded()
-    end
-
-    for itemName, itemInfo in pairs(ItemLibrary.Items or {}) do
-        local weaponName
-        if type(itemName) == "string" then
-            weaponName = itemName
-        end
-        if type(itemInfo) == "table" then
-            weaponName = itemInfo.Name or itemInfo.ItemName or weaponName
-        end
-
-        if type(weaponName) == "string" and not CosmeticLibrary.Cosmetics[weaponName] then
-            ensureWeaponData(weaponName)
-        end
-        yieldIfNeeded()
-    end
-end
-
-local function syncInitialSelection()
-    loadAllCosmeticsIntoInventory()
-
-    local weapon = selectedWeapon() or "Assault Rifle"
-    local data = getData()
-    local weaponData = data and data.WeaponInventory and data.WeaponInventory[weapon]
-
-    if weaponData then
-        state.localEquips[weapon] = state.localEquips[weapon] or {}
-        state.localEquips[weapon].Skin = cloneCosmetic(weaponData.Skin) or state.localEquips[weapon].Skin
-        state.localEquips[weapon].Wrap = cloneCosmetic(weaponData.Wrap) or state.localEquips[weapon].Wrap
-        state.localEquips[weapon].Charm = cloneCosmetic(weaponData.Charm) or state.localEquips[weapon].Charm
-    end
-
-    if weapon == "Assault Rifle" then
-        state.commitLocalCosmetic("Assault Rifle", "Skin", state.localEquips["Assault Rifle"] and state.localEquips["Assault Rifle"].Skin and state.localEquips["Assault Rifle"].Skin.Name or "AKEY-47", {})
-        state.commitLocalCosmetic("Assault Rifle", "Wrap", state.localEquips["Assault Rifle"] and state.localEquips["Assault Rifle"].Wrap and state.localEquips["Assault Rifle"].Wrap.Name or "Chromatic", state.localEquips["Assault Rifle"] and state.localEquips["Assault Rifle"].Wrap or {})
-        state.commitLocalCosmetic("Assault Rifle", "Charm", state.localEquips["Assault Rifle"] and state.localEquips["Assault Rifle"].Charm and state.localEquips["Assault Rifle"].Charm.Name or "10 Gallon Hat", {})
-    end
-
-    for weaponName in pairs(state.localEquips) do
-        if refreshWeaponIcons then
-            refreshWeaponIcons(weaponName)
-        end
-        refreshMenu(weaponName == weapon)
-    end
-end
-
-patchOwnership()
-patchItemLibraryImages()
-patchPlayerDataController()
-patchWeaponSlot()
-patchClientViewModel()
-patchStaticViewModel()
-patchFloatingModelClass()
-patchFloatingModelInstance()
-patchEquipmentState()
-patchRemote()
-installLoops()
-syncInitialSelection()
-refreshMenu(true)
-
-print("[RIVALS cosmetics] installed", state.version)
+chunk()
